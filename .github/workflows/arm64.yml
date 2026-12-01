@@ -1,4 +1,4 @@
-﻿name: Build signed HDR driver for ARM64
+name: Build signed HDR driver for ARM64
 
 on:
   push:
@@ -23,6 +23,8 @@ jobs:
           persist-credentials: false
 
       - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
+        with:
+          msbuild-architecture: x64
 
       - name: Install WDK
         run: choco install windowsdriverkit11 -y --no-progress
@@ -39,22 +41,11 @@ jobs:
             Select-Object -First 1
           if (-not $sdk) { throw 'No matching Windows SDK and IddCx 1.10 WDK headers found.' }
 
-          $umdfRoots = @(
-            (Join-Path $sdk.FullName 'wdf\umdf')
-            (Join-Path $kitsRoot 'Include\wdf\umdf')
-          ) | Where-Object { Test-Path $_ }
-          $umdf = $umdfRoots | ForEach-Object { Get-ChildItem $_ -Directory } |
-            Where-Object { $_.Name -match '^2\.\d+$' -and [version]$_.Name -ge [version]'2.25' } |
-            Sort-Object { [version]$_.Name } -Descending |
-            Select-Object -First 1
-          if (-not $umdf) { throw 'No UMDF 2.25 or newer WDK headers found.' }
-
-          Write-Host "Building with SDK $($sdk.Name) and UMDF $($umdf.Name)"
+          Write-Host "Building with SDK $($sdk.Name)"
           & msbuild 'Virtual Display Driver (HDR)\MttVDD.sln' /m /t:Build /v:minimal `
             /p:Configuration=Release /p:Platform=ARM64 `
             "/p:WindowsSdkDir=$kitsRoot" "/p:WindowsTargetPlatformVersion=$($sdk.Name)" `
-            "/p:UMDF_VERSION_MINOR=$(([version]$umdf.Name).Minor)" `
-            /p:EnableInfVerif=false /p:RunApiValidator=false `
+            /p:RunApiValidator=false `
             /p:SignMode=Off /p:EnableInf2Cat=false
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
