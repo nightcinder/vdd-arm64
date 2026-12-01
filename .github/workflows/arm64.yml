@@ -1,0 +1,114 @@
+﻿name: Build signed HDR driver for ARM64
+
+on:
+  push:
+    paths:
+      - '.github/workflows/arm64.yml'
+      - 'Virtual Display Driver (HDR)/**'
+      - 'Common/**'
+      - 'ThirdParty/Windows-Driver-Frameworks'
+      - '.gitmodules'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
+
+      - name: Install WDK
+        run: choco install windowsdriverkit11 -y --no-progress
+
+      - name: Build Release ARM64
+        run: |
+          $kitsRoot = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+          $sdk = Get-ChildItem (Join-Path $kitsRoot 'Include') -Directory |
+            Where-Object {
+              (Test-Path (Join-Path $_.FullName 'um\Windows.h')) -and
+              (Test-Path (Join-Path $_.FullName 'um\iddcx\1.10\iddcx.h'))
+            } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $sdk) { throw 'No matching Windows SDK and IddCx 1.10 WDK headers found.' }
+
+          $umdfRoots = @(
+            (Join-Path $sdk.FullName 'wdf\umdf')
+            (Join-Path $kitsRoot 'Include\wdf\umdf')
+          ) | Where-Object { Test-Path $_ }
+          $umdf = $umdfRoots | ForEach-Object { Get-ChildItem $_ -Directory } |
+            Where-Object { $_.Name -match '^2\.\d+$' -and [version]$_.Name -ge [version]'2.25' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $umdf) { throw 'No UMDF 2.25 or newer WDK headers found.' }
+
+          Write-Host "Building with SDK $($sdk.Name) and UMDF $($umdf.Name)"
+          & msbuild 'Virtual Display Driver (HDR)\MttVDD.sln' /m /t:Build /v:minimal `
+            /p:Configuration=Release /p:Platform=ARM64 `
+            "/p:WindowsSdkDir=$kitsRoot" "/p:WindowsTargetPlatformVersion=$($sdk.Name)" `
+            "/p:UMDF_VERSION_MINOR=$(([version]$umdf.Name).Minor)" `
+            /p:EnableInfVerif=false /p:RunApiValidator=false `
+            /p:SignMode=Off /p:EnableInf2Cat=false
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          "WDK_BIN=$(Join-Path $kitsRoot "bin\$($sdk.Name)")" >> $env:GITHUB_ENV
+
+      - name: Sign and verify driver package
+        run: |
+          $output = 'Virtual Display Driver (HDR)\ARM64\Release\MttVDD'
+          $package = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\MttVDD-ARM64"
+          Copy-Item -LiteralPath "$output\MttVDD.dll", "$output\MttVDD.inf" -Destination $package.FullName
+          Set-Location $package.FullName
+
+          $inf = Get-Content .\MttVDD.inf -Raw
+          if ($inf -notmatch '(?im)^\[Standard\.NTarm64(?:\.[^\]]+)?\]\s*$' -or
+              $inf -notmatch '(?im)^%DeviceName%\s*=\s*MyDevice_Install,\s*Root\\MttVDD\b') {
+            throw 'The stamped INF does not advertise the ARM64 root device.'
+          }
+
+          $dll = [IO.File]::OpenRead((Join-Path $package.FullName 'MttVDD.dll'))
+          try {
+            $pe = [IO.BinaryReader]::new($dll)
+            $dll.Position = 0x3c
+            $dll.Position = $pe.ReadUInt32()
+            if ($pe.ReadUInt32() -ne 0x4550 -or $pe.ReadUInt16() -ne 0xaa64) {
+              throw 'MttVDD.dll is not an ARM64 PE.'
+            }
+          } finally {
+            $dll.Dispose()
+          }
+
+          $signTool = Join-Path $env:WDK_BIN 'x64\signtool.exe'
+          $inf2cat = Join-Path $env:WDK_BIN 'x86\Inf2Cat.exe'
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=MttVDD ARM64 Test' `
+            -KeyExportPolicy NonExportable -HashAlgorithm SHA256 -CertStoreLocation Cert:\LocalMachine\My
+          Export-Certificate -Cert $cert -FilePath MttVDD-Test.cer | Out-Null
+          Import-Certificate -FilePath MttVDD-Test.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+
+          & $signTool sign /sm /s My /sha1 $cert.Thumbprint /fd SHA256 MttVDD.dll
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $inf2cat "/driver:$($package.FullName)" /os:10_GE_ARM64 /uselocaltime /verbose
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $signTool sign /sm /s My /sha1 $cert.Thumbprint /fd SHA256 MttVDD.cat
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $signTool verify /pa /v MttVDD.dll MttVDD.cat
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($file in 'MttVDD.inf', 'MttVDD.dll') {
+            & $signTool verify /pa /v /c MttVDD.cat $file
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+          Copy-Item -LiteralPath "$env:GITHUB_WORKSPACE\Virtual Display Driver (HDR)\vdd_settings.xml" -Destination .
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: MttVDD-HDR-ARM64
+          path: ${{ runner.temp }}/MttVDD-ARM64/
+          if-no-files-found: error
